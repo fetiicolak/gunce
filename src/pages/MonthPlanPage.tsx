@@ -44,7 +44,6 @@ export default function MonthPlanPage() {
   // Görünen ay kaydırdıkça değişir; okla/bildirimden gelen ?ay= ile o aya kaydırılır
   const [focused, setFocused] = useState(params.get('ay') ?? current)
   const [scrollTarget, setScrollTarget] = useState<{ month: string; n: number }>({ month: params.get('ay') ?? current, n: 0 })
-  const goMonth = (m: string) => setScrollTarget((t) => ({ month: m, n: t.n + 1 }))
 
   // Tarih filtresi: seçilmediyse görünen ay
   const from = params.get('bas')
@@ -63,6 +62,13 @@ export default function MonthPlanPage() {
       },
       { replace: true },
     )
+
+  // Ay değiştir (oklar, "Bu ay"): görünen ay hemen değişir, takvim o aya kayar, tarih filtresi kalkar
+  const goMonth = (m: string) => {
+    setFocused(m)
+    setScrollTarget((t) => ({ month: m, n: t.n + 1 }))
+    if (from) setRange(null)
+  }
 
   // Plan filtresi: gizlenen planlar (bu cihazda hatırlanır)
   const [hidden, setHiddenState] = useState(readHidden)
@@ -114,7 +120,7 @@ export default function MonthPlanPage() {
             <CalendarRange className="h-6 w-6" />
             <h1 className="truncate text-2xl font-bold tracking-tight md:text-3xl">Aylık Plan</h1>
           </div>
-          <div className="flex min-w-0 flex-1 items-center justify-between gap-2 sm:flex-none">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 sm:flex-none">
             <MonthNav month={focused} current={current} onChange={goMonth} />
             {!wide && (
               <Segmented
@@ -221,33 +227,51 @@ function ScrollGrid({
     return out
   }, [span])
 
-  // Başa hafta eklenince içerik aşağı kaymasın
+  // Başa hafta eklenince içerik aşağı kaymasın: eski ilk hafta, eklenenlerin yüksekliği kadar aşağı indi.
+  // (Toplam yükseklik farkına bakmak yanlıştı: satır yüksekliği sonradan değişince farka o da giriyordu.)
   const prevStart = useRef(span.start)
-  const prevHeight = useRef(0)
   useLayoutEffect(() => {
     const el = box.current
-    if (!el) return
-    if (span.start < prevStart.current) el.scrollTop += el.scrollHeight - prevHeight.current
+    const old = rows.current.get(prevStart.current)
+    if (el && old && span.start < prevStart.current) el.scrollTop += old.offsetTop - HEAD_H
     prevStart.current = span.start
-    prevHeight.current = el.scrollHeight
   }, [span])
 
-  // İstenen aya kaydır (ilk açılış, oklar, "Bu ay")
+  // İstenen aya kaydır (ilk açılış, oklar, "Bu ay"). Yalnızca hedef değişince; kaydırırken hafta
+  // eklenmesi ya da yükseklik değişmesi (telefonda adres çubuğu) görünümü geri sıçratmasın.
+  const pending = useRef<string | null>(target.month)
+  useLayoutEffect(() => {
+    pending.current = target.month
+  }, [target])
   useLayoutEffect(() => {
     const el = box.current
-    const first = startOfWeek(monthStart(target.month))
+    const month = pending.current
+    if (!el || !month || !rowH) return
+    const first = startOfWeek(monthStart(month))
     if (first < span.start || first > span.end) {
       setSpan((s) => ({ start: first < s.start ? addDays(first, -7 * 26) : s.start, end: first > s.end ? addDays(first, 7 * 30 + 6) : s.end }))
       return
     }
     const row = rows.current.get(first)
-    if (el && row) el.scrollTo({ top: row.offsetTop - HEAD_H, behavior: target.n ? 'smooth' : 'auto' })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target, weeks, rowH])
+    if (!row) return
+    pending.current = null
+    // Anında kaydır: yumuşak kaydırma sırasında başa hafta eklenirse yanlış yerde duruyordu
+    el.scrollTop = row.offsetTop - HEAD_H
+  }, [target, weeks, rowH, span])
+
+  // Satır yüksekliği değişince aynı hafta üstte kalsın
+  const prevRowH = useRef(0)
+  useLayoutEffect(() => {
+    const el = box.current
+    if (el && prevRowH.current && rowH && prevRowH.current !== rowH && !pending.current) {
+      el.scrollTop = Math.round((el.scrollTop * rowH) / prevRowH.current)
+    }
+    prevRowH.current = rowH
+  }, [rowH])
 
   const onScroll = () => {
     const el = box.current
-    if (!el) return
+    if (!el || pending.current) return
     // Görünen ay: üstten üçte birlik yerdeki haftanın Perşembesi
     const line = el.scrollTop + el.clientHeight / 3
     for (const w of weeks) {
