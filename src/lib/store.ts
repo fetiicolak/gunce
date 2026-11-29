@@ -35,7 +35,9 @@ interface Persisted {
   settings: Settings | null
   /** "tablo:id" -> sürüm; gönderilmeyi bekleyen satırlar */
   outbox: Record<string, number>
-  cursor: string | null
+  /** Tablo başına son alınan `updated_at`. Tek ortak imleç kullanılmamalı: uygulamaya sonradan eklenen bir
+   *  tablo (ör. events) eski sürümde ilerlemiş ortak imleç yüzünden eski satırlarını hiç çekmiyordu. */
+  cursors: Partial<Record<RowTable, string>>
 }
 
 interface State extends Persisted {
@@ -46,7 +48,7 @@ interface State extends Persisted {
 }
 
 const STORAGE_KEY = 'gunce-state'
-const empty: Persisted = { userId: null, lists: {}, items: {}, expenses: {}, events: {}, settings: null, outbox: {}, cursor: null }
+const empty: Persisted = { userId: null, lists: {}, items: {}, expenses: {}, events: {}, settings: null, outbox: {}, cursors: {} }
 
 export const useStore = create<State>(() => ({
   ...empty,
@@ -93,8 +95,8 @@ let persistTimer: ReturnType<typeof setTimeout> | undefined
 function schedulePersist() {
   clearTimeout(persistTimer)
   persistTimer = setTimeout(() => {
-    const { userId, lists, items, expenses, events, settings, outbox, cursor } = get()
-    if (userId) idbSet(STORAGE_KEY, { userId, lists, items, expenses, events, settings, outbox, cursor }).catch(() => {})
+    const { userId, lists, items, expenses, events, settings, outbox, cursors } = get()
+    if (userId) idbSet(STORAGE_KEY, { userId, lists, items, expenses, events, settings, outbox, cursors }).catch(() => {})
   }, 300)
 }
 
@@ -186,7 +188,8 @@ function mergeRow(table: Table, row: Record<string, unknown>, sentVersions?: Rec
     if (row.deleted_at) delete current[id]
     else current[id] = normalize(table, row)
     const updated = row.updated_at as string
-    return { [table]: current, cursor: !s.cursor || updated > s.cursor ? updated : s.cursor }
+    const prev = s.cursors[table as RowTable]
+    return { [table]: current, cursors: !prev || updated > prev ? { ...s.cursors, [table]: updated } : s.cursors }
   })
   schedulePersist()
 }
@@ -215,10 +218,11 @@ export async function pull() {
     // Eşzamanlı işlemlerde kaçırmamak için imleçten 2 dk geri gidilir; birleştirme idempotent.
     // Sunucu silinmiş satırları 30 gün sonra tamamen siler; 25 günden uzun süre eşitlenmemiş
     // bir cihaz o silmeleri kaçırmasın diye baştan tam çekim yapar.
-    let cursor = get().cursor
-    if (cursor && Date.now() - new Date(cursor).getTime() > 25 * 86_400_000) cursor = null
-    const since = cursor ? new Date(new Date(cursor).getTime() - 120_000).toISOString() : null
     for (const table of ROW_TABLES) {
+      // İmleci olmayan tablo (yeni cihaz, yeni tablo, eski kayıt) baştan tam çekilir
+      let cursor = get().cursors[table] ?? null
+      if (cursor && Date.now() - new Date(cursor).getTime() > 25 * 86_400_000) cursor = null
+      const since = cursor ? new Date(new Date(cursor).getTime() - 120_000).toISOString() : null
       const seen = new Set<string>()
       let from = 0
       for (;;) {
@@ -267,7 +271,12 @@ export async function initStore(userId: string, opts: { localOnly?: boolean } = 
   localOnly = !!opts.localOnly
   const saved = (await idbGet(STORAGE_KEY).catch(() => null)) as Persisted | null
   // Eski kayıtlarda yeni tablolar yok; boş sözlükle tamamla
-  if (saved && saved.userId === userId) set({ ...empty, ...saved, ready: true })
+  // Eski kayıtlardaki tek ortak `cursor` atılır (cursors boş kalır → her tablo bir kez tam çekilir)
+  if (saved && saved.userId === userId) {
+    const { cursor: _old, ...rest } = saved as Persisted & { cursor?: unknown }
+    void _old
+    set({ ...empty, ...rest, cursors: rest.cursors ?? {}, ready: true })
+  }
   else set({ ...empty, userId, ready: true })
 
   await pull()
