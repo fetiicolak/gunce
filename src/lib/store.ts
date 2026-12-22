@@ -421,6 +421,8 @@ export function createItem(input: NewItem): Item {
   if (item.due_date && rec?.freq === 'weekly' && rec.byWeekday?.length && !rec.byWeekday.includes(weekday(item.due_date))) {
     item.due_date = nextOccurrence(item.due_date, rec) ?? item.due_date
   }
+  // Günüm'den eklenip tarihi ileri seçilen öğe bugünün listesinde kalmasın
+  if (item.due_date && item.due_date > todayStr()) item.my_day = null
   if (item.due_date && !input.reminders) item.reminders = [{ id: uuid(), type: 'offset', minutes: 0 }]
   if (item.due_date && !item.due_time) item.due_time = defaultTime()
   put('items', item)
@@ -431,6 +433,10 @@ export function updateItem(id: string, patch: Partial<Item>) {
   const item = get().items[id]
   if (!item) return
   const next = { ...item, ...patch }
+  // İleri bir tarihe taşınan öğe Günüm'den çıkar; sonradan elle "Günüme ekle" yine çalışır
+  if (patch.due_date && patch.due_date !== item.due_date && patch.due_date > todayStr() && patch.my_day === undefined) {
+    next.my_day = null
+  }
   // Tarih ilk kez verildiyse ve hiç hatırlatma yoksa "tam zamanında" ekle
   if (patch.due_date && !item.due_date && !patch.reminders && next.reminders.length === 0) {
     next.reminders = [{ id: uuid(), type: 'offset', minutes: 0 }]

@@ -218,7 +218,7 @@ async function rollForward(item: Item, settings: ScheduleSettings, now: number):
     date = nextOccurrence(date, item.recurrence)
   }
   if (!date || date === item.due_date) return false
-  const { error } = await supabase.from('items').update({ due_date: date }).eq('id', item.id)
+  const { error } = await supabase.from('items').update({ due_date: date, my_day: null }).eq('id', item.id)
   if (error) throw error
   item.due_date = date
   return true
