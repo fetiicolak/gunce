@@ -23,6 +23,7 @@ import {
   type ExpenseRow,
   type PlanFire,
 } from '../_shared/plans.ts'
+import { expiryFor, lateBody, RETRY_EVERY_MS, stillRelevant, ttlFor, type RefRow } from '../_shared/delivery.ts'
 
 const WINDOW_MS = 6 * 60_000
 const DEFAULT_SETTINGS: ScheduleSettings = { timezone: 'Europe/Istanbul', default_time: '09:00' }
@@ -38,6 +39,17 @@ interface Sub {
   endpoint: string
   p256dh: string
   auth: string
+}
+interface Delivery {
+  id: string
+  payload: Payload
+  refs: string[]
+  timezone: string
+  created_at: string
+  last_sent_at: string
+  expires_at: string
+  failed: boolean
+  sub: (Sub & { acks: boolean }) | null
 }
 interface Payload {
   title: string
@@ -64,11 +76,19 @@ const CORS = {
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS })
   if (req.headers.get('x-cron-secret') !== Deno.env.get('CRON_SECRET')) {
+    const body = await req.json().catch(() => null)
+    if (body?.ack) return await acknowledge(String(body.ack))
     return await testNotification(req)
   }
   try {
-    const result = await run(Date.now())
-    return Response.json(result)
+    const now = Date.now()
+    const result = await run(now)
+    // Yeniden gönderme aksasa da yeni bildirimler etkilenmesin
+    const retried = await retryUndelivered(now).catch((e) => {
+      console.error('retry failed', e)
+      return 0
+    })
+    return Response.json({ ...result, retried })
   } catch (e) {
     console.error(e)
     return Response.json({ error: String(e) }, { status: 500 })
@@ -122,16 +142,19 @@ async function run(now: number) {
     const settings = entries[0].settings
     const digest = entries.filter((d) => isDigestable(d.item, d.ft))
     const single = digest.length >= 2 ? entries.filter((d) => !digest.includes(d)) : entries
-    const payloads = single.map((d) => singlePayload(d.item, d.ft, settings))
-    if (digest.length >= 2) payloads.push(digestPayload(digest, settings, now))
+    const payloads = single.map((d) => ({ payload: singlePayload(d.item, d.ft, settings), refs: [d.item.id] }))
+    if (digest.length >= 2) payloads.push({ payload: digestPayload(digest, settings, now), refs: digest.map((d) => d.item.id) })
     const userSubs = ((subs ?? []) as Sub[]).filter((s) => s.user_id === userId)
-    for (const p of payloads) sent += await sendToAll(userSubs, p)
+    for (const p of payloads) {
+      sent += await deliver(userSubs, p.payload, p.refs, settings.timezone, now, expiryFor(now, settings.timezone))
+    }
   }
   // Harcama ve etkinlik bildirimleri tek tek gider
   for (const p of planDue) {
     if (!claimedKeys.has(`${p.id}#${p.key}`)) continue
     const userSubs = ((subs ?? []) as Sub[]).filter((sub) => sub.user_id === p.user_id)
-    sent += await sendToAll(userSubs, p.payload)
+    const tz = (settingsByUser.get(p.user_id) ?? DEFAULT_SETTINGS).timezone
+    sent += await deliver(userSubs, p.payload, [p.id], tz, now, expiryFor(now, tz, p.onlyToday))
   }
   return { rolled, sent, due: due.length, plan: planDue.length }
 }
@@ -158,7 +181,7 @@ async function collectPlanDue(now: number, settingsByUser: Map<string, ScheduleS
     supabase.from('events').select('id,user_id,date,title,time,location,note,deleted_at').is('deleted_at', null).gte('date', from).lte('date', to),
   ])
   if (e1 || e2) throw e1 ?? e2
-  const out: { id: string; user_id: string; key: string; payload: Payload }[] = []
+  const out: { id: string; user_id: string; key: string; payload: Payload; onlyToday?: boolean }[] = []
   const inWindow = (f: PlanFire) => f.at <= now && f.at > now - WINDOW_MS
 
   const byUser = new Map<string, ExpenseRow[]>()
@@ -196,6 +219,7 @@ async function collectPlanDue(now: number, settingsByUser: Map<string, ScheduleS
         id: ev.id,
         user_id: ev.user_id,
         key: f.key,
+        onlyToday: f.kind === 'event-eve',
         payload: {
           title: `📅 ${ev.title}`,
           body: `${when}${time}${place}${note ?`\n${note}` : ''}`,
@@ -302,27 +326,127 @@ async function testNotification(req: Request): Promise<Response> {
   return Response.json({ sent }, { headers: CORS })
 }
 
+/** Takipsiz gönderim (deneme bildirimi). */
 async function sendToAll(subs: Sub[], payload: Payload): Promise<number> {
-  let ok = 0
-  await Promise.all(
-    subs.map(async (sub) => {
-      try {
-        await webpush.sendNotification(
-          { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-          JSON.stringify(payload),
-          { TTL: 60 * 60 * 12, urgency: 'high' },
-        )
-        ok++
-        await supabase.from('push_subscriptions').update({ last_used_at: new Date().toISOString() }).eq('id', sub.id)
-      } catch (e) {
-        const status = (e as { statusCode?: number }).statusCode
-        if (status === 404 || status === 410) {
-          await supabase.from('push_subscriptions').delete().eq('id', sub.id)
-        } else {
-          console.error('push failed', sub.endpoint.slice(0, 60), status, (e as Error).message)
-        }
-      }
+  const results = await Promise.all(subs.map((sub) => push(sub, payload, 60 * 60)))
+  return results.filter(Boolean).length
+}
+
+/** Her cihaz için teslim kaydı açıp gönderir. "Aldım" demeyen cihaza `retryUndelivered` yeniden yollar. */
+async function deliver(
+  subs: Sub[],
+  payload: Payload,
+  refs: string[],
+  timezone: string,
+  now: number,
+  expiresAt: number,
+): Promise<number> {
+  if (!subs.length) return 0
+  const at = new Date(now).toISOString()
+  const rows = subs.map((sub) => ({
+    id: crypto.randomUUID() as string,
+    sub_id: sub.id,
+    payload,
+    refs,
+    timezone,
+    created_at: at,
+    last_sent_at: at,
+    expires_at: new Date(expiresAt).toISOString(),
+  }))
+  // Kayıt açılamazsa bildirim yine de gitsin; sadece tekrar denenmez
+  const { error } = await supabase.from('notification_deliveries').insert(rows)
+  if (error) console.error('delivery insert failed', error)
+  const results = await Promise.all(
+    subs.map(async (sub, i) => {
+      const ok = await push(sub, payload, ttlFor(now, expiresAt), rows[i].id)
+      if (!ok && !error) await supabase.from('notification_deliveries').update({ failed: true }).eq('id', rows[i].id)
+      return ok
     }),
   )
-  return ok
+  return results.filter(Boolean).length
+}
+
+/** Cihazdan "aldım" yanıtı gelmeyen bildirimleri 10 dakikada bir, süresi dolana kadar yeniden gönderir. */
+async function retryUndelivered(now: number): Promise<number> {
+  const { data, error } = await supabase
+    .from('notification_deliveries')
+    .select('id,payload,refs,timezone,created_at,last_sent_at,expires_at,failed,sub:push_subscriptions(id,user_id,endpoint,p256dh,auth,acks)')
+    .is('acked_at', null)
+    .gt('expires_at', new Date(now).toISOString())
+    .lte('last_sent_at', new Date(now - RETRY_EVERY_MS).toISOString())
+    .order('created_at')
+    .limit(100)
+  if (error) throw error
+  // Eski service worker "aldım" diyemez; ona yalnızca gönderimi başarısız olanlar tekrarlanır
+  const pending = ((data ?? []) as unknown as Delivery[]).filter((d) => d.sub && (d.sub.acks || d.failed))
+  if (!pending.length) return 0
+
+  const ids = [...new Set(pending.flatMap((d) => d.refs))]
+  const known = new Map<string, RefRow>()
+  const found = await Promise.all([
+    supabase.from('items').select('id,deleted_at,completed_at').in('id', ids),
+    supabase.from('expenses').select('id,deleted_at,paid_on').in('id', ids),
+    supabase.from('events').select('id,deleted_at').in('id', ids),
+  ])
+  for (const { data: rows, error: e } of found) {
+    if (e) throw e
+    for (const r of (rows ?? []) as RefRow[]) known.set(r.id, r)
+  }
+
+  let sent = 0
+  for (const d of pending) {
+    const table = supabase.from('notification_deliveries')
+    if (!stillRelevant(d.refs, known)) {
+      await table.update({ expires_at: new Date(now).toISOString() }).eq('id', d.id)
+      continue
+    }
+    // Üst üste binen iki çalıştırma aynı bildirimi iki kez yollamasın
+    const { data: mine } = await table
+      .update({ last_sent_at: new Date(now).toISOString() })
+      .eq('id', d.id)
+      .eq('last_sent_at', d.last_sent_at)
+      .is('acked_at', null)
+      .select('id')
+    if (!mine?.length) continue
+    const payload = { ...d.payload, body: lateBody(d.payload.body, Date.parse(d.created_at), now, d.timezone) }
+    const ok = await push(d.sub!, payload, ttlFor(now, Date.parse(d.expires_at)), d.id)
+    if (ok) sent++
+    if (ok === d.failed) await supabase.from('notification_deliveries').update({ failed: !ok }).eq('id', d.id)
+  }
+  return sent
+}
+
+/** Service worker bildirimi alınca çağırır. Rastgele teslim kimliği yetki yerine geçer. */
+async function acknowledge(id: string): Promise<Response> {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return new Response('bad id', { status: 400, headers: CORS })
+  const { error } = await supabase
+    .from('notification_deliveries')
+    .update({ acked_at: new Date().toISOString() })
+    .eq('id', id)
+    .is('acked_at', null)
+  return new Response(error ? 'error' : 'ok', { status: error ? 500 : 200, headers: CORS })
+}
+
+async function push(sub: Sub, payload: Payload, ttl: number, deliveryId?: string): Promise<boolean> {
+  const body = deliveryId
+    ? { ...payload, id: deliveryId, ack: `${Deno.env.get('SUPABASE_URL')}/functions/v1/dispatch` }
+    : payload
+  try {
+    await webpush.sendNotification(
+      { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+      JSON.stringify(body),
+      // topic: yeniden gönderilen kopya, push servisinde bekleyen eskisinin yerine geçer (birikmez)
+      { TTL: ttl, urgency: 'high', ...(deliveryId ? { topic: deliveryId.replace(/-/g, '') } : {}) },
+    )
+    await supabase.from('push_subscriptions').update({ last_used_at: new Date().toISOString() }).eq('id', sub.id)
+    return true
+  } catch (e) {
+    const status = (e as { statusCode?: number }).statusCode
+    if (status === 404 || status === 410) {
+      await supabase.from('push_subscriptions').delete().eq('id', sub.id)
+    } else {
+      console.error('push failed', sub.endpoint.slice(0, 60), status, (e as Error).message)
+    }
+    return false
+  }
 }

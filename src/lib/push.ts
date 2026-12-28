@@ -38,7 +38,8 @@ export async function currentSubscription(): Promise<PushSubscription | null> {
 async function saveSubscription(sub: PushSubscription) {
   const json = sub.toJSON()
   const { error } = await supabase.from('push_subscriptions').upsert(
-    { endpoint: sub.endpoint, p256dh: json.keys!.p256dh, auth: json.keys!.auth, device_name: deviceName() },
+    // acks: bu sürümün service worker'ı bildirimi alınca sunucuya haber verir (sw.ts); ulaşmayan yeniden gönderilir
+    { endpoint: sub.endpoint, p256dh: json.keys!.p256dh, auth: json.keys!.auth, device_name: deviceName(), acks: true },
     { onConflict: 'endpoint' },
   )
   if (error) throw error

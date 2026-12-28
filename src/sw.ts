@@ -16,6 +16,24 @@ interface PushPayload {
   body: string
   url: string
   tag: string
+  /** Teslim kaydı ve "aldım" adresi; sunucu yanıt gelene kadar yeniden gönderir */
+  id?: string
+  ack?: string
+}
+
+/** Sunucuya "bildirim ulaştı" der. Telefon yeni açılmışken ağ gecikebilir; birkaç kez dener. */
+async function acknowledge({ id, ack }: PushPayload) {
+  if (!id || !ack) return
+  for (const wait of [0, 2000, 6000]) {
+    if (wait) await new Promise((r) => setTimeout(r, wait))
+    try {
+      // text/plain: ön istek (CORS preflight) gerekmesin
+      const res = await fetch(ack, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ ack: id }) })
+      if (res.ok) return
+    } catch {
+      /* yeniden dene */
+    }
+  }
 }
 
 type BadgeNavigator = WorkerNavigator & {
@@ -42,15 +60,14 @@ self.addEventListener('push', (event) => {
   } catch {
     data = { title: 'Günce', body: event.data?.text() ?? '', url: '#/', tag: 'gunce' }
   }
-  event.waitUntil(
-    self.registration.showNotification(data.title, {
-      body: data.body,
-      tag: data.tag,
-      icon: 'pwa-192x192.png',
-      badge: 'pwa-64x64.png',
-      data: { url: data.url },
-    }).then(syncBadge),
-  )
+  const shown = self.registration.showNotification(data.title, {
+    body: data.body,
+    tag: data.tag,
+    icon: 'pwa-192x192.png',
+    badge: 'pwa-64x64.png',
+    data: { url: data.url },
+  })
+  event.waitUntil(Promise.all([shown.then(syncBadge), shown.then(() => acknowledge(data))]))
 })
 
 // Bildirim kaydırılıp kapatılınca (tarayıcı bu olayı gönderiyorsa) rozeti güncelle
